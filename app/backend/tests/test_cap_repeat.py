@@ -17,3 +17,13 @@ def test_keeps_text_without_exact_repeat():
 
 def test_never_removes_whole_caption():
     assert _drop_repeated_lead("banned from", "from") == "from"
+
+
+def test_drops_four_word_overlap_repeat():
+    assert (
+        _drop_repeated_lead(
+            "but later said that he was",
+            "said that he was going to run.",
+        )
+        == "going to run."
+    )

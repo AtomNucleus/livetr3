@@ -47,6 +47,7 @@ def test_end_of_speech_at_size_cap_still_resets_silero():
     vad._current = [frame.copy() for _ in range(4)]
     vad._pending = frame.copy()
     vad._vad_iterator.side_effect = None
+    vad._vad_iterator.side_effect = None
     vad._vad_iterator.return_value = {"end": 0}
     result = vad.ingest(frame)
     assert result.force_flushed
@@ -96,3 +97,24 @@ def test_loud_speech_keeps_the_absolute_silence_flush_level():
     for _ in range(20):
         result = vad.ingest(np.full(320, 0.0009, dtype=np.float32))
     assert result.speech_ended
+
+
+def test_decoded_prefix_short_tail_is_not_dropped_below_min_utterance():
+    vad = fake_silero()
+    vad.max_utterance_frames = 300
+    vad.min_utterance_frames = 40  # 800 ms
+    frame = np.full(320, 0.1, dtype=np.float32)
+    for _ in range(50):
+        vad.ingest(frame)
+    snapshot = vad.current_audio().copy()
+    for _ in range(5):
+        vad.ingest(frame)
+    assert vad.split_decoded_prefix(snapshot)
+    assert len(vad._current) < vad.min_utterance_frames
+    vad._vad_iterator.side_effect = None
+    vad._vad_iterator.return_value = {"end": 0}
+    result = vad.ingest(np.zeros(320, dtype=np.float32))
+    if not result.speech_ended:
+        result = vad.ingest(np.zeros(320, dtype=np.float32))
+    assert result.speech_ended and result.audio is not None
+    assert not vad._from_decoded_prefix

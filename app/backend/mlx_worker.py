@@ -39,6 +39,9 @@ MAINTENANCE_TIMEOUT_SECONDS = max(1.0, float(os.getenv("MAINTENANCE_TIMEOUT_SECO
 AST_MAX_AUDIO_SECONDS = 30
 # Tokens per MTP verify step: block - 1 drafted proposals plus the target bonus.
 MTP_BLOCK_SIZE = max(2, int(os.getenv("LIVETR3_MTP_BLOCK", "3")))
+# Text-only translation has lower MTP acceptance (~45-54% vs ~67% on audio AST),
+# so block 2 beats block 3 on both median and p95 (ablation 2026-12-09).
+MTP_TRANSLATE_BLOCK_SIZE = max(2, int(os.getenv("LIVETR3_MTP_TRANSLATE_BLOCK", "2")))
 # Prefill chunk for cancellable jobs, so a cancel lands between chunks instead
 # of after the whole prompt (cancel-to-free p95 0.39 -> 0.07 s, ABBA
 # 2026-10-27). 0 keeps one full-speed prefill for every job.
@@ -64,6 +67,27 @@ AST_PROMPT = (
 
 AST_SOURCE_CONTEXT_CHARS = 240
 
+# Parakeet ASR + accelerated Gemma text-only translation for supported source
+# languages (all 25 European languages in parakeet-tdt-0.6b-v3). Uses in-memory
+# log-mel (no WAV/ffmpeg), text prefix KV cache, MTP drafting, utterance-scoped
+# hint drafting, and exact-source translation reuse.
+# Modes: "all" (partials + finals, default), "finals", or "off" (Gemma audio AST).
+_FINAL_ASR_COMPAT = os.getenv("LIVETR3_FINAL_ASR", "").strip().lower()
+_DEFAULT_PARAKEET_ASR = "off" if _FINAL_ASR_COMPAT == "gemma" else "all"
+PARAKEET_ASR = os.getenv("LIVETR3_PARAKEET_ASR", _DEFAULT_PARAKEET_ASR).strip().lower()
+PARAKEET_MODEL = os.getenv("LIVETR3_PARAKEET_MODEL", "mlx-community/parakeet-tdt-0.6b-v3")
+PARAKEET_LANGUAGES = frozenset({
+    "bulgarian", "croatian", "czech", "danish", "dutch", "english", "estonian", "finnish",
+    "french", "german", "greek", "hungarian", "italian", "latvian", "lithuanian", "maltese",
+    "polish", "portuguese", "romanian", "russian", "slovak", "slovenian", "spanish",
+    "swedish", "ukrainian",
+})
+TRANSLATE_PROMPT = (
+    "Translate the following {src} speech transcript into {tgt}. "
+    "Output only the {tgt} translation, nothing else.\n\n{text}"
+)
+TRANSLATE_CACHE_MAX = 32
+
 POLISH_PROMPT = (
     "You will receive a rough transcription. Remove filler words "
     "(um, uh, er, you know, like), fix punctuation, fix capitalization, "
@@ -78,6 +102,10 @@ class ASTResult:
     translation: str
     complete: bool
     truncated: bool
+
+
+_USE_GEMMA = object()  # Parakeet path declined; fall back to Gemma audio AST
+
 
 class MTPGenerationError(RuntimeError):
     """One candidate attempt failed; the next attempt uses ordinary decoding."""
@@ -127,16 +155,29 @@ class MLXWorker:
         self.model, self.processor = load(MODEL_PATH)
         self.config = self.model.config
         self._draft_model = None
-        # The previous decode's tokens, drafted (and verified) in the next one.
+        # Utterance-scoped previous decode tokens, drafted (and verified) in the next decode.
         self._hint_draft = None
-        self._hint_tokens: list[int] = []
+        self._ast_hint: tuple[int | None, list[int]] = (None, [])
+        self._translate_hint: tuple[int | None, list[int]] = (None, [])
+        self._translate_cache: dict[tuple[str, str, tuple[str, ...], str], tuple[str, list[int]]] = {}
         self._generation_cancelled: Callable[[], bool] | None = None
         if CANCELLABLE_PREFILL_CHUNK:
             _install_cancel_hook(self.model, lambda: self._generation_cancelled)
         self._prefix_cache = None
+        self._text_prefix_cache = None
         if PREFIX_CACHE:
-            from prefix_cache import PrefixKVCache
+            from prefix_cache import PrefixKVCache, TextPrefixKVCache
             self._prefix_cache = PrefixKVCache(self.model)
+            self._text_prefix_cache = TextPrefixKVCache(self.model)
+        self._parakeet = None
+        if PARAKEET_ASR in {"all", "finals"}:
+            try:
+                from parakeet_mlx import from_pretrained as load_parakeet
+                self._parakeet = load_parakeet(PARAKEET_MODEL)
+                trace("parakeet_loaded", model=PARAKEET_MODEL, mode=PARAKEET_ASR)
+            except Exception as error:
+                logger.exception("Parakeet unavailable; retaining Gemma audio transcription")
+                trace("parakeet_unavailable", error=type(error).__name__)
         if os.getenv("LIVETR3_GEMMA_MTP", "1") == "1":
             try:
                 from mlx_vlm.speculative.drafters import load_drafter, validate_drafter_compatibility
@@ -158,14 +199,374 @@ class MLXWorker:
 
     def _warmup(self) -> None:
         silent = np.zeros(16_000, dtype=np.float32)
-        self.ast(
+        if self._parakeet is not None:
+            try:
+                self._transcribe_parakeet(silent)
+            except Exception:
+                logger.info("Parakeet warmup failed", exc_info=True)
+            self._translate_text(
+                "Thank you.",
+                "English",
+                "Spanish",
+                custom_vocab=None,
+                max_tokens=8,
+                priority="partial",
+                cancelled=None,
+                on_progress=None,
+                utterance_id=None,
+                record_cache=False,
+            )
+            self._translate_hint = (None, [])
+        self._ast_gemma_audio(
             silent,
             "English",
             "Spanish",
             prior_context=[],
+            custom_vocab=None,
+            code_switching_enabled=False,
             max_tokens=8,
             priority="partial",
+            cancelled=None,
+            on_progress=None,
+            utterance_id=None,
         )
+        self._ast_hint = (None, [])
+
+    def _get_hint(self, attr: str, utterance_id: int | None) -> list[int]:
+        stored_uid, stored_tokens = getattr(self, attr, (None, []))
+        if utterance_id is None or stored_uid == utterance_id:
+            return stored_tokens
+        return []
+
+    def _save_hint(
+        self,
+        attr: str,
+        utterance_id: int | None,
+        tokens: list[int],
+        *,
+        completed: bool,
+    ) -> None:
+        if not tokens:
+            return
+        stored_uid, stored_tokens = getattr(self, attr, (None, []))
+        if completed or stored_uid != utterance_id or len(tokens) > len(stored_tokens):
+            setattr(self, attr, (utterance_id, list(tokens)))
+
+    def _should_use_parakeet(
+        self,
+        src: str,
+        priority: Literal["partial", "final"],
+        code_switching_enabled: bool,
+    ) -> bool:
+        if getattr(self, "_parakeet", None) is None or code_switching_enabled:
+            return False
+        if PARAKEET_ASR == "off":
+            return False
+        if PARAKEET_ASR == "finals" and priority != "final":
+            return False
+        return src.strip().lower() in PARAKEET_LANGUAGES
+
+    def _transcribe_parakeet(self, audio_f32_16k: np.ndarray) -> str:
+        if audio_f32_16k.size < 160:
+            return ""
+        import mlx.core as mx
+        from parakeet_mlx.audio import get_logmel
+
+        mel = get_logmel(
+            mx.array(audio_f32_16k, dtype=mx.float32),
+            self._parakeet.preprocessor_config,
+        )
+        result = self._parakeet.generate(mel)[0]
+        return " ".join(result.text.split())
+
+    def _parakeet_and_translate(
+        self,
+        audio_f32_16k: np.ndarray,
+        src: str,
+        tgt: str,
+        custom_vocab: list[str] | None,
+        max_tokens: int,
+        priority: Literal["partial", "final"],
+        cancelled: Callable[[], bool] | None,
+        on_progress: Callable[[str], None] | None,
+        utterance_id: int | None,
+    ) -> ASTResult | None | object:
+        if cancelled is not None and cancelled():
+            return None
+        started = time.monotonic()
+        try:
+            source = self._transcribe_parakeet(audio_f32_16k)
+        except Exception as error:
+            logger.exception("Parakeet transcription failed; falling back to Gemma audio")
+            trace("parakeet_failed", priority=priority, error=type(error).__name__)
+            return _USE_GEMMA
+        asr_seconds = time.monotonic() - started
+        if not source:
+            trace("parakeet_asr", priority=priority, asr_seconds=asr_seconds,
+                  translate_seconds=0.0, words=0, cache_hit=False)
+            return ASTResult("", "", False, False)
+        if cancelled is not None and cancelled():
+            return None
+        if src.strip().lower() == tgt.strip().lower():
+            if on_progress is not None:
+                on_progress(f"{source}\n{tgt.strip()}: {source}")
+            trace("parakeet_asr", priority=priority, asr_seconds=asr_seconds,
+                  translate_seconds=0.0, words=len(source.split()), cache_hit=True)
+            return ASTResult(source, source, True, False)
+
+        translate_started = time.monotonic()
+        result, cache_hit = self._translate_text(
+            source,
+            src,
+            tgt,
+            custom_vocab=custom_vocab,
+            max_tokens=max_tokens,
+            priority=priority,
+            cancelled=cancelled,
+            on_progress=on_progress,
+            utterance_id=utterance_id,
+        )
+        if result is None:
+            return None
+        if result is _USE_GEMMA:
+            return _USE_GEMMA
+        trace(
+            "parakeet_asr",
+            priority=priority,
+            asr_seconds=asr_seconds,
+            translate_seconds=time.monotonic() - translate_started,
+            words=len(source.split()),
+            cache_hit=cache_hit,
+            truncated=result.truncated,
+        )
+        return result
+
+    def _translate_text(
+        self,
+        source: str,
+        src: str,
+        tgt: str,
+        *,
+        custom_vocab: list[str] | None,
+        max_tokens: int,
+        priority: Literal["partial", "final"],
+        cancelled: Callable[[], bool] | None,
+        on_progress: Callable[[str], None] | None,
+        utterance_id: int | None,
+        record_cache: bool = True,
+    ) -> tuple[ASTResult | None | object, bool]:
+        vocabulary = (
+            [" ".join(item.split()) for item in custom_vocab if item.strip()][:12]
+            if custom_vocab else []
+        )
+        cache_key = (src.strip().lower(), tgt.strip().lower(), tuple(vocabulary), source)
+        cache = getattr(self, "_translate_cache", None)
+        if record_cache and cache is not None and cache_key in cache:
+            cached_translation, cached_tokens = cache[cache_key]
+            self._save_hint("_translate_hint", utterance_id, cached_tokens, completed=True)
+            if on_progress is not None and cached_translation:
+                on_progress(f"{source}\n{tgt.strip()}: {cached_translation}")
+            return ASTResult(source, cached_translation, True, False), True
+
+        from mlx_vlm import stream_generate
+        from mlx_vlm.prompt_utils import apply_chat_template
+
+        prompt_prefix = TRANSLATE_PROMPT.format(src=src, tgt=tgt, text="")
+        if vocabulary:
+            prompt_prefix = (
+                f"Names or terms that may appear: {', '.join(vocabulary)}. "
+                "Keep them as written.\n\n" + prompt_prefix
+            )
+        prompt_text = prompt_prefix + source
+        formatted = apply_chat_template(
+            self.processor,
+            self.config,
+            prompt_text,
+            num_audios=0,
+        )
+        prefix_idx = formatted.find(prompt_prefix)
+        prefix_text = (
+            formatted[:prefix_idx + len(prompt_prefix)]
+            if prefix_idx != -1 else None
+        )
+        label = re.compile(
+            rf"^\s*(?:\*{{1,2}})?\s*{re.escape(tgt.strip())}\s*(?:\*{{1,2}})?\s*[:：]\s*",
+            re.IGNORECASE,
+        )
+
+        def clean(text: str) -> str:
+            for marker in ("<turn|>", "</s>", "<|end_of_turn|>"):
+                text = text.replace(marker, "")
+            return label.sub("", text.strip(), count=1).strip(" \n*`_")
+
+        def generate_once(token_budget: int) -> ASTResult | None:
+            if cancelled is not None and cancelled():
+                return None
+            draft = getattr(self, "_draft_model", None)
+            draft_kwargs = {}
+            counters_before = (0, 0, 0)
+            hint = getattr(self, "_hint_draft", None) if draft is not None else None
+            hint_before = dict(hint.stats) if hint is not None else {}
+            if hint is not None:
+                hint.set_hint(self._get_hint("_translate_hint", utterance_id))
+            if draft is not None:
+                draft_kwargs = dict(
+                    draft_model=draft,
+                    draft_kind="mtp",
+                    draft_block_size=MTP_TRANSLATE_BLOCK_SIZE,
+                )
+                counters_before = _mtp_counters(draft)
+            started = time.monotonic()
+            first_response_seconds = None
+            prefill_kwargs = {}
+            if CANCELLABLE_PREFILL_CHUNK and cancelled is not None:
+                prefill_kwargs = dict(prefill_step_size=CANCELLABLE_PREFILL_CHUNK)
+            prefix_tokens = None
+
+            def guarded_responses():
+                nonlocal prefix_tokens
+                cached = None
+                text_cache = getattr(self, "_text_prefix_cache", None)
+                cache_active = False
+                try:
+                    if text_cache is not None and prefix_text is not None:
+                        cache_active = True
+                        cached = text_cache.prepare(self.processor, formatted, prefix_text)
+                        cache_active = cached is not None
+                    if cached is None:
+                        yield from stream_generate(
+                            self.model,
+                            self.processor,
+                            formatted,
+                            max_tokens=token_budget,
+                            temperature=0.0,
+                            top_p=0.95,
+                            top_k=64,
+                            **draft_kwargs,
+                            **prefill_kwargs,
+                        )
+                        return
+                    inputs, prefix_tokens = cached
+                    with text_cache.embeddings(inputs) as inputs:
+                        yield from stream_generate(
+                            self.model,
+                            self.processor,
+                            formatted,
+                            max_tokens=token_budget,
+                            temperature=0.0,
+                            top_p=0.95,
+                            top_k=64,
+                            **inputs,
+                            **draft_kwargs,
+                            **prefill_kwargs,
+                        )
+                except GenerationCancelled:
+                    raise
+                except Exception as error:
+                    if cache_active and text_cache is not None:
+                        self._text_prefix_cache = None
+                        logger.exception("Text prefix cache decode failed; disabling the cache")
+                        trace("text_prefix_cache_failed", error=type(error).__name__)
+                        raise PrefixCacheError from error
+                    if draft is None:
+                        raise
+                    self._draft_model = None
+                    logger.exception("MTP text translation failed; disabling candidate")
+                    trace("mtp_fallback", phase="translate", error=type(error).__name__)
+                    raise MTPGenerationError from error
+
+            stream = guarded_responses()
+            pieces: list[str] = []
+            tokens: list[int] = []
+            latest_response: object | None = None
+            last_progress = ""
+            completed = False
+            self._generation_cancelled = cancelled
+            try:
+                for response in stream:
+                    if cancelled is not None and cancelled():
+                        return None
+                    if first_response_seconds is None:
+                        first_response_seconds = time.monotonic() - started
+                    latest_response = response
+                    piece = getattr(response, "text", None)
+                    if isinstance(piece, str):
+                        pieces.append(piece)
+                    token = getattr(response, "token", None)
+                    if isinstance(token, int):
+                        tokens.append(token)
+                    if on_progress is not None:
+                        partial = clean("".join(pieces))
+                        if partial and partial != last_progress:
+                            on_progress(f"{source}\n{tgt.strip()}: {partial}")
+                            last_progress = partial
+                completed = True
+            except GenerationCancelled:
+                return None
+            finally:
+                self._generation_cancelled = None
+                if tokens:
+                    self._save_hint("_translate_hint", utterance_id, tokens, completed=completed)
+                if hint is not None:
+                    hint.set_hint(())
+                hint_counts = (
+                    {f"hint_{key}": hint.stats[key] - hint_before[key] for key in hint_before}
+                    if hint is not None else {}
+                )
+                elapsed = time.monotonic() - started
+                after = _mtp_counters(draft) if draft is not None else counters_before
+                trace(
+                    "translate_decode",
+                    mtp=draft is not None,
+                    priority=priority,
+                    prefill_chunk=prefill_kwargs.get("prefill_step_size"),
+                    prefix_tokens=prefix_tokens,
+                    token_budget=token_budget,
+                    elapsed_seconds=elapsed,
+                    first_response_seconds=first_response_seconds,
+                    prompt_tokens=getattr(latest_response, "prompt_tokens", None),
+                    prompt_tps=getattr(latest_response, "prompt_tps", None),
+                    generation_tokens=getattr(latest_response, "generation_tokens", None),
+                    generation_tps=getattr(latest_response, "generation_tps", None),
+                    finish_reason=getattr(latest_response, "finish_reason", None),
+                    rounds=after[0] - counters_before[0],
+                    accepted=after[1] - counters_before[1],
+                    drafted=after[2] - counters_before[2],
+                    **hint_counts,
+                )
+                close = getattr(stream, "close", None)
+                if callable(close):
+                    close()
+
+            translation = clean("".join(pieces))
+            truncated = _generation_was_truncated(latest_response, token_budget)
+            complete = bool(translation and not truncated)
+            if complete and record_cache and cache is not None:
+                if len(cache) >= TRANSLATE_CACHE_MAX:
+                    cache.pop(next(iter(cache)))
+                cache[cache_key] = (translation, list(tokens))
+            return ASTResult(source, translation, complete, truncated)
+
+        def attempt(token_budget: int) -> ASTResult | None:
+            for _ in range(2):
+                try:
+                    return generate_once(token_budget)
+                except (MTPGenerationError, PrefixCacheError):
+                    pass
+            return generate_once(token_budget)
+
+        result = attempt(max_tokens)
+        if result is None:
+            return None, False
+        if priority == "final" and result.truncated:
+            retry_budget = min(768, max_tokens * 2)
+            if retry_budget > max_tokens:
+                result = attempt(retry_budget)
+                if result is None:
+                    return None, False
+        if not result.translation and not result.truncated:
+            return _USE_GEMMA, False
+        return result, False
 
     def ast(
         self,
@@ -179,6 +580,7 @@ class MLXWorker:
         priority: Literal["partial", "final"] = "final",
         cancelled: Callable[[], bool] | None = None,
         on_progress: Callable[[str], None] | None = None,
+        utterance_id: int | None = None,
     ) -> ASTResult | None:
         audio_f32_16k = np.asarray(audio_f32_16k, dtype=np.float32).reshape(-1)
         if audio_f32_16k.shape[0] > AST_MAX_AUDIO_SECONDS * 16_000:
@@ -186,6 +588,49 @@ class MLXWorker:
                 f"Gemma AST audio exceeds the {AST_MAX_AUDIO_SECONDS}-second clip limit"
             )
 
+        if self._should_use_parakeet(src, priority, code_switching_enabled):
+            transcribed = self._parakeet_and_translate(
+                audio_f32_16k,
+                src,
+                tgt,
+                custom_vocab,
+                max_tokens,
+                priority,
+                cancelled,
+                on_progress,
+                utterance_id,
+            )
+            if transcribed is not _USE_GEMMA:
+                return transcribed
+
+        return self._ast_gemma_audio(
+            audio_f32_16k,
+            src,
+            tgt,
+            prior_context,
+            custom_vocab,
+            code_switching_enabled,
+            max_tokens,
+            priority,
+            cancelled,
+            on_progress,
+            utterance_id,
+        )
+
+    def _ast_gemma_audio(
+        self,
+        audio_f32_16k: np.ndarray,
+        src: str,
+        tgt: str,
+        prior_context: list[tuple[str, str]],
+        custom_vocab: list[str] | None = None,
+        code_switching_enabled: bool = False,
+        max_tokens: int = 256,
+        priority: Literal["partial", "final"] = "final",
+        cancelled: Callable[[], bool] | None = None,
+        on_progress: Callable[[str], None] | None = None,
+        utterance_id: int | None = None,
+    ) -> ASTResult | None:
         from mlx_vlm import stream_generate
         from mlx_vlm.prompt_utils import apply_chat_template
 
@@ -239,7 +684,7 @@ class MLXWorker:
                 hint = getattr(self, "_hint_draft", None) if draft is not None else None
                 hint_before = dict(hint.stats) if hint is not None else {}
                 if hint is not None:
-                    hint.set_hint(getattr(self, "_hint_tokens", ()))
+                    hint.set_hint(self._get_hint("_ast_hint", utterance_id))
                 if draft is not None:
                     draft_kwargs = dict(draft_model=draft, draft_kind="mtp", draft_block_size=MTP_BLOCK_SIZE)
                     counters_before = _mtp_counters(draft)
@@ -305,6 +750,7 @@ class MLXWorker:
                 tokens: list[int] = []
                 latest_response: object | None = None
                 last_progress_text = ""
+                completed = False
                 self._generation_cancelled = cancelled
                 try:
                     for response in stream:
@@ -325,10 +771,13 @@ class MLXWorker:
                             if progress_text and progress_text != last_progress_text:
                                 on_progress(progress_text)
                                 last_progress_text = progress_text
+                    completed = True
                 except GenerationCancelled:
                     return None
                 finally:
                     self._generation_cancelled = None
+                    if tokens:
+                        self._save_hint("_ast_hint", utterance_id, tokens, completed=completed)
                     if hint is not None:
                         hint.set_hint(())
                     hint_counts = (
@@ -355,8 +804,6 @@ class MLXWorker:
                         close()
 
                 output = "".join(pieces)
-                if tokens:
-                    self._hint_tokens = tokens
                 original, translation = _parse_ast_response(output, tgt, src)
                 truncated = _generation_was_truncated(latest_response, token_budget)
                 complete = bool(original and translation and not truncated)
@@ -904,12 +1351,6 @@ class MLXWorkerService:
             raise WorkerProcessError("MLX worker process exited unexpectedly")
 
         payload = job.payload
-        if job.kind == "ast":
-            payload = {
-                key: value
-                for key, value in job.payload.items()
-                if key != "utterance_id"
-            }
         request = {
             "job_id": job.sequence,
             "kind": job.kind,

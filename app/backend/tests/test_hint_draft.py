@@ -17,6 +17,11 @@ def test_propose_uses_a_shorter_tail_at_the_start():
     assert propose([1], [1, 2, 3], 0, 4) == ([2, 3], 3)
 
 
+def test_propose_single_token_only_matches_start_of_hint():
+    assert propose([5], [1, 2, 5, 6, 7], 0, 4) == ([], 0)
+    assert propose([5], [5, 6, 7], 0, 4) == ([6, 7], 3)
+
+
 def test_propose_prefers_the_match_after_the_cursor():
     hint = [1, 2, 3, 10, 1, 2, 3, 20]
     assert propose([1, 2, 3], hint, 0, 1) == ([10], 4)

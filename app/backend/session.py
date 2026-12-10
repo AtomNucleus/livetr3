@@ -240,12 +240,12 @@ def _trim_to_transcribable_audio(audio: np.ndarray) -> np.ndarray:
     )
 
 
-def _drop_repeated_lead(previous: str, text: str, max_words: int = 3) -> str:
-    """Remove words a cap-cut caption repeats from the end of the previous one.
+def _drop_repeated_lead(previous: str, text: str, max_words: int = 5) -> str:
+    """Remove words a cap-cut or decoded-prefix caption repeats from the end of the previous one.
 
-    The six-second cap repeats up to 300 ms of audio when it finds no quiet
-    cut, so the next caption can start with the word that ended the last one
-    ("banned from | from the games"). Only an exact match of up to three
+    The six-second cap and decoded-prefix splits repeat up to 300 ms of audio,
+    so the next caption can start with the words that ended the last one
+    ("banned from | from the games"). Only an exact match of up to five
     words is removed, and never the whole caption.
     """
     word = lambda token: re.sub(r"[^\w']", "", token.casefold())
@@ -997,7 +997,11 @@ class TranscriptionSession:
         self._finalized.add(utterance_id)
         commit_reason = self._finalizing.pop(utterance_id, "silero_end")
         last = self._last_final
-        if last is not None and last[0] == utterance_id - 1 and last[3] == "max_utterance_cap":
+        if (
+            last is not None
+            and last[0] == utterance_id - 1
+            and last[3] in {"max_utterance_cap", "decoded_prefix"}
+        ):
             original = _drop_repeated_lead(last[1], original)
             translation = _drop_repeated_lead(last[2], translation)
         self._last_final = (utterance_id, original, translation, commit_reason)

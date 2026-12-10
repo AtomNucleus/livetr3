@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import mlx.core as mx
 import pytest
 
-from prefix_cache import PrefixKVCache
+from prefix_cache import PrefixKVCache, TextPrefixKVCache
 
 BOA = 9
 
@@ -239,3 +239,52 @@ def test_cancel_while_the_early_final_prepares_keeps_the_cache(monkeypatch, tmp_
                       cancelled=lambda: False) is None
     assert worker._prefix_cache is cache and worker._draft_model is draft
     assert calls == [] and "prefix_cache_failed" not in traced
+
+
+def test_text_prefix_cache_builds_once_copies_and_guards_bpe_boundary(monkeypatch):
+    monkeypatch.setattr(importlib.import_module("mlx_vlm.models.cache"), "make_prompt_cache",
+                        lambda lm: [FakeCache(), FakeCache()])
+
+    class FakeTokenizer:
+        def __init__(self, mapping):
+            self.mapping = mapping
+
+        def encode(self, text, add_special_tokens=False):
+            return list(self.mapping[text])
+
+    fake_model = FakeModel()
+    cache = TextPrefixKVCache(fake_model)
+    tok = FakeTokenizer({
+        "PRE:": [10, 11, 12],
+        "PRE:hello": [10, 11, 12, 20, 21],
+        "PRE:world": [10, 11, 12, 30],
+        "PRE2:": [10, 99, 12],
+        "PRE2:hi": [10, 99, 12, 40],
+        "PRE:merged": [10, 11, 999, 50],  # BPE merged token 12 with suffix
+    })
+    processor = SimpleNamespace(tokenizer=tok)
+
+    first, plen = cache.prepare(processor, "PRE:hello", "PRE:")
+    assert plen == 3
+    assert first["input_ids"][0].tolist() == [20, 21]
+    assert cache.builds == 1
+    with cache.embeddings(first) as inputs:
+        assert "_prefix_embedding" not in inputs
+        served = fake_model.get_input_embeddings(None, None)
+        assert served.inputs_embeds.shape == (1, 2, 3)
+    assert "get_input_embeddings" not in vars(fake_model)
+
+    second, _ = cache.prepare(processor, "PRE:world", "PRE:")
+    assert second["input_ids"][0].tolist() == [30]
+    assert cache.builds == 1
+
+    # Private copies: mutating first does not corrupt second.
+    first["prompt_cache"][0].state[0][0, 0] = 777.0
+    assert second["prompt_cache"][0].state[0][0, 0].item() == 33.0
+
+    # Distinct prefix rebuilds.
+    cache.prepare(processor, "PRE2:hi", "PRE2:")
+    assert cache.builds == 2
+
+    # Boundary merge safely declines cache.
+    assert cache.prepare(processor, "PRE:merged", "PRE:") is None

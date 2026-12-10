@@ -17,9 +17,10 @@ from typing import Any
 import mlx.core as mx
 
 HINT_DRAFT_ENABLED = os.getenv("LIVETR3_HINT_DRAFT", "1").lower() not in {"0", "false", "no", "off"}
-# Drafted hint tokens per verify block. On sermon audio 24 beat 8, 16 and 32 (each round costs more,
-# but far fewer rounds are needed).
-HINT_DRAFT_MAX = max(2, int(os.getenv("LIVETR3_HINT_DRAFT_MAX", "24")))
+# Drafted hint tokens per verify block. On M1 Pro Gemma 4 E4B 8-bit, width 6..32
+# all share a single Metal GEMM tile (~175 ms), while width 48 jumps to a second
+# tile (~307 ms). 31 drafted tokens + 1 bonus fills one 32-token tile.
+HINT_DRAFT_MAX = max(2, int(os.getenv("LIVETR3_HINT_DRAFT_MAX", "31")))
 # Emitted tokens that must match the hint before it is trusted.
 HINT_MATCH_TOKENS = 3
 
@@ -36,11 +37,18 @@ def propose(emitted: Sequence[int], hint: Sequence[int], cursor: int, limit: int
     """Return (hint tokens to draft, hint index after them) for the emitted tail.
 
     The match nearest after ``cursor`` (where the last proposal ended) wins,
-    so repeated phrases follow the hint in order.
+    so repeated phrases follow the hint in order. A single opening token only
+    matches at the start of the hint so a common first word cannot trigger a
+    spurious mid-sentence verify block.
     """
     n = min(HINT_MATCH_TOKENS, len(emitted))
     if n == 0 or limit < 1 or len(hint) <= n:
         return [], cursor
+    if n == 1:
+        if hint[0] != emitted[-1]:
+            return [], cursor
+        tokens = list(hint[1:1 + limit])
+        return tokens, 1 + len(tokens)
     tail = list(emitted[-n:])
     best = None
     for start in range(0, len(hint) - n):

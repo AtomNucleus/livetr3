@@ -62,6 +62,7 @@ class RMSGate:
         self._current: list[np.ndarray] = []
         self._speech_active = False
         self._below_threshold_frames = 0
+        self._from_decoded_prefix = False
 
     @property
     def speech_active(self) -> bool:
@@ -85,6 +86,7 @@ class RMSGate:
             return False
         boundary = prefix.size // FRAME_SAMPLES
         self._current = self._current[max(0, boundary - self.overlap_frames):]
+        self._from_decoded_prefix = True
         return True
 
     def _cap_cut(self) -> tuple[int, int] | None:
@@ -130,6 +132,7 @@ class RMSGate:
         self._current = []
         self._speech_active = False
         self._below_threshold_frames = 0
+        self._from_decoded_prefix = False
 
     def _rollover(self) -> None:
         self.reset()
@@ -174,7 +177,7 @@ class RMSGate:
             self._rollover()
             self._pre_roll = deque(carry, maxlen=max(self.overlap_frames, len(carry)))
         elif self._below_threshold_frames >= self.trailing_silence_frames:
-            if len(self._current) >= self.min_utterance_frames:
+            if self._from_decoded_prefix or len(self._current) >= self.min_utterance_frames:
                 audio = self.current_audio()
                 speech_ended = True
             self.reset()
@@ -299,7 +302,10 @@ class SileroVAD(RMSGate):
             self.reset()
         if end_event and not result.speech_ended:
             audio = self.current_audio()
-            speech_ended = len(self._current) >= self.min_utterance_frames
+            speech_ended = (
+                self._from_decoded_prefix
+                or len(self._current) >= self.min_utterance_frames
+            )
             self.reset()
             return SegmentResult(
                 rms=result.rms,
